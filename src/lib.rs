@@ -194,12 +194,12 @@ pub struct LruCache<K, V, S = DefaultHasher> {
     tail: *mut LruEntry<K, V>,
 }
 
-struct RetainRebuildGuard<K: Hash + Eq, V, S: BuildHasher> {
-    cache: *mut LruCache<K, V, S>,
+struct RetainRebuildGuard<'a, K: Hash + Eq, V, S: BuildHasher> {
+    cache: &'a mut LruCache<K, V, S>,
     armed: bool,
 }
 
-impl<K: Hash + Eq, V, S: BuildHasher> Drop for RetainRebuildGuard<K, V, S> {
+impl<K: Hash + Eq, V, S: BuildHasher> Drop for RetainRebuildGuard<'_, K, V, S> {
     fn drop(&mut self) {
         if !self.armed {
             return;
@@ -1604,8 +1604,9 @@ impl<K: Hash + Eq, V, S: BuildHasher> LruCache<K, V, S> {
             cache: self,
             armed: true,
         };
+        let cache = &mut *rebuild_guard.cache;
 
-        while !core::ptr::eq(node, self.tail) {
+        while !core::ptr::eq(node, cache.tail) {
             // Grab the next node before we potentially free the current one.
             let next = unsafe { (*node).next };
 
@@ -1625,21 +1626,21 @@ impl<K: Hash + Eq, V, S: BuildHasher> LruCache<K, V, S> {
         // Check that the current key for each node still resolves to that same
         // node. This detects hash or equality changes without storing a second
         // full-cache snapshot. The guard handles Hash/Eq panics during the check.
-        if self.map_matches_list() {
+        if cache.map_matches_list() {
+            if removed.is_empty() {
+                rebuild_guard.armed = false;
+                return;
+            }
             // Remove entries by node identity. Looking them up for removal by key
             // could select a different equal entry if a predicate mutated Eq.
             removed.sort_unstable_by_key(|node| *node as usize);
-            self.map.retain(|_, node| {
+            cache.map.retain(|_, node| {
                 removed
                     .binary_search_by_key(&(node.as_ptr() as usize), |removed| *removed as usize)
                     .is_err()
             });
             for &node in &removed {
-                self.detach(node);
-            }
-            if removed.is_empty() {
-                rebuild_guard.armed = false;
-                return;
+                cache.detach(node);
             }
             for node in removed.drain(..) {
                 let mut old_node = unsafe { *Box::from_raw(node) };
@@ -1651,8 +1652,7 @@ impl<K: Hash + Eq, V, S: BuildHasher> LruCache<K, V, S> {
 
             // A rejected key's destructor can mutate a retained key through
             // shared interior state. Check the index again after those drops.
-            rebuild_guard.armed = true;
-            if self.map_matches_list() {
+            if cache.map_matches_list() {
                 rebuild_guard.armed = false;
                 return;
             }
@@ -1661,18 +1661,18 @@ impl<K: Hash + Eq, V, S: BuildHasher> LruCache<K, V, S> {
         // The index no longer matches the list. Rebuild it from surviving nodes;
         // the guard keeps the cache valid if user Hash/Eq or Drop implementations panic.
         for &node in &removed {
-            self.detach(node);
+            cache.detach(node);
         }
-        self.map.clear();
+        cache.map.clear();
 
-        let mut pending = self.rebuild_map_from_list();
+        let mut pending = cache.rebuild_map_from_list();
         pending.extend(removed);
         loop {
             // Remove borrowed pointers to pending nodes, then rebuild from the
             // survivors before their destructors run. Destructors can mutate
             // surviving keys, so another pass follows each drop batch.
-            self.map.clear();
-            let duplicates = self.rebuild_map_from_list();
+            cache.map.clear();
+            let duplicates = cache.rebuild_map_from_list();
             for node in pending {
                 let mut old_node = unsafe { *Box::from_raw(node) };
                 unsafe {
@@ -1682,8 +1682,8 @@ impl<K: Hash + Eq, V, S: BuildHasher> LruCache<K, V, S> {
             }
             pending = duplicates;
             if pending.is_empty() {
-                self.map.clear();
-                pending = self.rebuild_map_from_list();
+                cache.map.clear();
+                pending = cache.rebuild_map_from_list();
                 if pending.is_empty() {
                     break;
                 }
@@ -3376,7 +3376,7 @@ mod tests {
     }
 
     #[test]
-    fn test_retain_rebuild_panic_leaves_cache_valid() {
+    fn test_retain_hash_check_panic_leaves_cache_valid() {
         use std::panic::{catch_unwind, AssertUnwindSafe};
 
         let mut cache = LruCache::new(NonZeroUsize::new(2).unwrap());
@@ -3404,6 +3404,53 @@ mod tests {
                 panic_hash: Rc::new(Cell::new(false)),
             },
             20,
+        );
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn test_retain_guard_clears_partially_rebuilt_index() {
+        use super::RetainRebuildGuard;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let mut cache = LruCache::new(NonZeroUsize::new(2).unwrap());
+        let panic_hash = Rc::new(Cell::new(false));
+        cache.put(
+            PanicHashKey {
+                value: Rc::new(Cell::new(1)),
+                panic_hash: panic_hash.clone(),
+            },
+            10,
+        );
+        cache.put(
+            PanicHashKey {
+                value: Rc::new(Cell::new(2)),
+                panic_hash: Rc::new(Cell::new(false)),
+            },
+            20,
+        );
+
+        // Rebuild in most-recent-first order so one insertion succeeds before
+        // hashing the older key panics.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let guard = RetainRebuildGuard {
+                cache: &mut cache,
+                armed: true,
+            };
+            guard.cache.map.clear();
+            panic_hash.set(true);
+            guard.cache.rebuild_map_from_list();
+        }));
+
+        assert!(result.is_err());
+        assert!(cache.is_empty());
+        assert_eq!(cache.iter().next().map(|(_, value)| *value), None);
+        cache.put(
+            PanicHashKey {
+                value: Rc::new(Cell::new(3)),
+                panic_hash: Rc::new(Cell::new(false)),
+            },
+            30,
         );
         assert_eq!(cache.len(), 1);
     }
