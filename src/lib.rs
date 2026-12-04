@@ -394,12 +394,7 @@ impl<K: Hash + Eq, V, S: BuildHasher> LruCache<K, V, S> {
             }
             None => {
                 let (replaced, node) = self.replace_or_create_node(k, v);
-                let node_ptr: *mut LruEntry<K, V> = node.as_ptr();
-
-                self.attach(node_ptr);
-
-                let keyref = unsafe { (*node_ptr).key.as_ptr() };
-                self.map.insert(KeyRef { k: keyref }, node);
+                self.insert_and_attach(node);
 
                 replaced.filter(|_| capture)
             }
@@ -436,6 +431,50 @@ impl<K: Hash + Eq, V, S: BuildHasher> LruCache<K, V, S> {
                 NonNull::new(Box::into_raw(Box::new(LruEntry::new(k, v)))).unwrap(),
             )
         }
+    }
+
+    // Publishes `node` in the map, then links it at the front of the LRU list.
+    //
+    // `node` is in neither structure: it is a fresh `Box::into_raw` allocation, or a
+    // node `replace_or_create_node` already removed. `HashMap::insert` runs `Hash`
+    // and `Eq` and may rehash every stored key. That user code can panic. hashbrown
+    // writes the new entry only after those calls return, and an interrupted resize
+    // keeps the old table, so a panic leaves the map unchanged.
+    //
+    // Nothing else owns the allocation until the map stores the pointer (`NonNull`
+    // is `Copy` and does not free it). The guard frees the node if `insert` unwinds,
+    // which is the case where it was never published. The guard is disarmed only
+    // after `insert` returns, when `Drop` for `LruCache` will free the map entry.
+    // `attach` writes list pointers and does not run user code, so it cannot panic
+    // in the window where the map owns the node and the list does not yet.
+    #[inline]
+    fn insert_and_attach(&mut self, node: NonNull<LruEntry<K, V>>) {
+        struct Guard<K, V> {
+            node: NonNull<LruEntry<K, V>>,
+            armed: bool,
+        }
+
+        impl<K, V> Drop for Guard<K, V> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                // Same reclaim as `Drop` for `LruCache`. `MaybeUninit` will not drop
+                // the key and value a second time.
+                unsafe {
+                    let mut entry = *Box::from_raw(self.node.as_ptr());
+                    ptr::drop_in_place(entry.key.as_mut_ptr());
+                    ptr::drop_in_place(entry.val.as_mut_ptr());
+                }
+            }
+        }
+
+        let node_ptr = node.as_ptr();
+        let mut guard = Guard { node, armed: true };
+        let keyref = unsafe { (*node_ptr).key.as_ptr() };
+        self.map.insert(KeyRef { k: keyref }, node);
+        guard.armed = false;
+        self.attach(node_ptr);
     }
 
     /// Returns a reference to the value of the key in the cache or `None` if it is not
@@ -713,11 +752,7 @@ impl<K: Hash + Eq, V, S: BuildHasher> LruCache<K, V, S> {
             let v = f(&k);
             let (replaced, node) = self.replace_or_create_node(k, v);
             let node_ptr: *mut LruEntry<K, V> = node.as_ptr();
-
-            self.attach(node_ptr);
-
-            let keyref = unsafe { (*node_ptr).key.as_ptr() };
-            self.map.insert(KeyRef { k: keyref }, node);
+            self.insert_and_attach(node);
 
             (unsafe { &*(*node_ptr).val.as_ptr() }, replaced)
         }
@@ -828,11 +863,7 @@ impl<K: Hash + Eq, V, S: BuildHasher> LruCache<K, V, S> {
             let v = f();
             let (replaced, node) = self.replace_or_create_node(k.to_owned(), v);
             let node_ptr: *mut LruEntry<K, V> = node.as_ptr();
-
-            self.attach(node_ptr);
-
-            let keyref = unsafe { (*node_ptr).key.as_ptr() };
-            self.map.insert(KeyRef { k: keyref }, node);
+            self.insert_and_attach(node);
 
             (unsafe { &*(*node_ptr).val.as_ptr() }, replaced)
         }
@@ -981,11 +1012,7 @@ impl<K: Hash + Eq, V, S: BuildHasher> LruCache<K, V, S> {
             let v = f(&k)?;
             let (replaced, node) = self.replace_or_create_node(k, v);
             let node_ptr: *mut LruEntry<K, V> = node.as_ptr();
-
-            self.attach(node_ptr);
-
-            let keyref = unsafe { (*node_ptr).key.as_ptr() };
-            self.map.insert(KeyRef { k: keyref }, node);
+            self.insert_and_attach(node);
 
             Ok((unsafe { &*(*node_ptr).val.as_ptr() }, replaced))
         }
@@ -1102,11 +1129,7 @@ impl<K: Hash + Eq, V, S: BuildHasher> LruCache<K, V, S> {
             let v = f()?;
             let (replaced, node) = self.replace_or_create_node(k.to_owned(), v);
             let node_ptr: *mut LruEntry<K, V> = node.as_ptr();
-
-            self.attach(node_ptr);
-
-            let keyref = unsafe { (*node_ptr).key.as_ptr() };
-            self.map.insert(KeyRef { k: keyref }, node);
+            self.insert_and_attach(node);
 
             Ok((unsafe { &*(*node_ptr).val.as_ptr() }, replaced))
         }
@@ -1238,11 +1261,7 @@ impl<K: Hash + Eq, V, S: BuildHasher> LruCache<K, V, S> {
             let v = f(&k);
             let (replaced, node) = self.replace_or_create_node(k, v);
             let node_ptr: *mut LruEntry<K, V> = node.as_ptr();
-
-            self.attach(node_ptr);
-
-            let keyref = unsafe { (*node_ptr).key.as_ptr() };
-            self.map.insert(KeyRef { k: keyref }, node);
+            self.insert_and_attach(node);
 
             (unsafe { &mut *(*node_ptr).val.as_mut_ptr() }, replaced)
         }
@@ -1355,11 +1374,7 @@ impl<K: Hash + Eq, V, S: BuildHasher> LruCache<K, V, S> {
             let v = f();
             let (replaced, node) = self.replace_or_create_node(k.to_owned(), v);
             let node_ptr: *mut LruEntry<K, V> = node.as_ptr();
-
-            self.attach(node_ptr);
-
-            let keyref = unsafe { (*node_ptr).key.as_ptr() };
-            self.map.insert(KeyRef { k: keyref }, node);
+            self.insert_and_attach(node);
 
             (unsafe { &mut *(*node_ptr).val.as_mut_ptr() }, replaced)
         }
@@ -1513,11 +1528,7 @@ impl<K: Hash + Eq, V, S: BuildHasher> LruCache<K, V, S> {
             let v = f(&k)?;
             let (replaced, node) = self.replace_or_create_node(k, v);
             let node_ptr: *mut LruEntry<K, V> = node.as_ptr();
-
-            self.attach(node_ptr);
-
-            let keyref = unsafe { (*node_ptr).key.as_ptr() };
-            self.map.insert(KeyRef { k: keyref }, node);
+            self.insert_and_attach(node);
 
             unsafe { Ok((&mut *(*node_ptr).val.as_mut_ptr(), replaced)) }
         }
@@ -1638,11 +1649,7 @@ impl<K: Hash + Eq, V, S: BuildHasher> LruCache<K, V, S> {
             let v = f()?;
             let (replaced, node) = self.replace_or_create_node(k.to_owned(), v);
             let node_ptr: *mut LruEntry<K, V> = node.as_ptr();
-
-            self.attach(node_ptr);
-
-            let keyref = unsafe { (*node_ptr).key.as_ptr() };
-            self.map.insert(KeyRef { k: keyref }, node);
+            self.insert_and_attach(node);
 
             unsafe { Ok((&mut *(*node_ptr).val.as_mut_ptr(), replaced)) }
         }
@@ -4303,5 +4310,100 @@ mod tests {
         cache.put(PanicKey(5), "e");
         let _ = cache.get(&PanicKey(3));
         for (_k, _v) in cache.iter() {}
+    }
+
+    // `Hash` panics once for `PanicHashKey(id)` when this is `Some(id)`.
+    std::thread_local! {
+        static PANIC_ON_HASH: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+        static PANIC_HASH_VALUE_DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[derive(PartialEq, Eq, Debug)]
+    struct PanicHashKey(u32);
+
+    impl std::hash::Hash for PanicHashKey {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            if PANIC_ON_HASH.with(|flag| flag.get() == Some(self.0)) {
+                PANIC_ON_HASH.with(|flag| flag.set(None));
+                panic!("Hash panics");
+            }
+            self.0.hash(state);
+        }
+    }
+
+    struct PanicHashVal(u32);
+
+    impl Drop for PanicHashVal {
+        fn drop(&mut self) {
+            PANIC_HASH_VALUE_DROPS.with(|drops| drops.set(drops.get() + 1));
+        }
+    }
+
+    /// Fill an unbounded cache with keys 1..=3, then run `insert` while the next
+    /// rehash of key 1 panics. The fourth insert grows the map.
+    fn assert_rehash_panic_keeps_cache_consistent(
+        insert: impl FnOnce(&mut LruCache<PanicHashKey, PanicHashVal>),
+    ) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        PANIC_ON_HASH.with(|flag| flag.set(None));
+        PANIC_HASH_VALUE_DROPS.with(|drops| drops.set(0));
+
+        let mut cache = LruCache::unbounded();
+        for i in 1..=3 {
+            cache.put(PanicHashKey(i), PanicHashVal(i));
+        }
+        assert_eq!(PANIC_HASH_VALUE_DROPS.with(|drops| drops.get()), 0);
+
+        // Growth rehashes the keys already stored. Key 1's `Hash` panics once.
+        PANIC_ON_HASH.with(|flag| flag.set(Some(1)));
+        let inserted = catch_unwind(AssertUnwindSafe(|| insert(&mut cache)));
+        assert!(inserted.is_err());
+
+        assert_eq!(cache.iter().count(), cache.len());
+        let mut iter = cache.iter();
+        let keys = [
+            iter.next().map(|(key, val)| (key.0, val.0)),
+            iter.next().map(|(key, val)| (key.0, val.0)),
+            iter.next().map(|(key, val)| (key.0, val.0)),
+            iter.next().map(|(key, val)| (key.0, val.0)),
+        ];
+        assert_eq!(keys, [Some((3, 3)), Some((2, 2)), Some((1, 1)), None]);
+        for key in keys.into_iter().flatten() {
+            assert!(cache.contains(&PanicHashKey(key.0)));
+        }
+        assert!(!cache.contains(&PanicHashKey(4)));
+        for i in 1..=3 {
+            assert!(cache.contains(&PanicHashKey(i)));
+        }
+        // The rejected node was freed, not left detached from both structures.
+        assert_eq!(PANIC_HASH_VALUE_DROPS.with(|drops| drops.get()), 1);
+
+        let drained = catch_unwind(AssertUnwindSafe(|| while cache.pop_lru().is_some() {}));
+        assert!(drained.is_ok());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.iter().count(), 0);
+        assert_eq!(PANIC_HASH_VALUE_DROPS.with(|drops| drops.get()), 4);
+    }
+
+    #[test]
+    fn test_put_hash_panic_during_rehash_keeps_list_and_map_consistent() {
+        assert_rehash_panic_keeps_cache_consistent(|cache| {
+            cache.put(PanicHashKey(4), PanicHashVal(4));
+        });
+    }
+
+    #[test]
+    fn test_get_or_insert_hash_panic_during_rehash_keeps_list_and_map_consistent() {
+        assert_rehash_panic_keeps_cache_consistent(|cache| {
+            cache.get_or_insert(PanicHashKey(4), || PanicHashVal(4));
+        });
+    }
+
+    #[test]
+    fn test_get_or_insert_mut_hash_panic_during_rehash_keeps_list_and_map_consistent() {
+        assert_rehash_panic_keeps_cache_consistent(|cache| {
+            cache.get_or_insert_mut(PanicHashKey(4), || PanicHashVal(4));
+        });
     }
 }
