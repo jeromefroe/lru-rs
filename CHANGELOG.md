@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.19.3](https://github.com/jeromefroe/lru-rs/tree/0.19.3) - 2026-12-28
+
+- Keep new capacity when `Hash` panics during shrink.
+
 ## [v0.19.2](https://github.com/jeromefroe/lru-rs/tree/0.19.2) - 2026-11-23
 
 - Add more methods to retrieve evicted entries.
