@@ -2212,9 +2212,16 @@ impl<K: Hash + Eq, V, S: BuildHasher> LruCache<K, V, S> {
         while self.map.len() > cap.get() {
             self.pop_lru();
         }
-        self.map.shrink_to_fit();
 
+        let shrinking = cap < self.cap;
+        // `shrink_to_fit` rehashes the stored keys, and `Hash` may panic.
+        // Record the new capacity first so a panic cannot leave the
+        // evictions above applied under the old capacity. Growing the
+        // cache does not need to shrink the map's allocation.
         self.cap = cap;
+        if shrinking {
+            self.map.shrink_to_fit();
+        }
     }
 
     /// Clears the contents of the cache.
@@ -4405,5 +4412,37 @@ mod tests {
         assert_rehash_panic_keeps_cache_consistent(|cache| {
             cache.get_or_insert_mut(PanicHashKey(4), || PanicHashVal(4));
         });
+    }
+
+    #[test]
+    fn test_resize_hash_panic_during_shrink_keeps_new_capacity() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        PANIC_ON_HASH.with(|flag| flag.set(None));
+
+        let mut cache = LruCache::new(NonZeroUsize::new(16).unwrap());
+        for i in 1..=16 {
+            cache.put(PanicHashKey(i), i);
+        }
+
+        // Shrinking evicts keys 1..=12, then `shrink_to_fit` rehashes the
+        // survivors. Key 16's `Hash` panics once during that rehash.
+        PANIC_ON_HASH.with(|flag| flag.set(Some(16)));
+        let resized = catch_unwind(AssertUnwindSafe(|| {
+            cache.resize(NonZeroUsize::new(4).unwrap());
+        }));
+        assert!(resized.is_err());
+
+        // The evictions already happened, so the new capacity must be in
+        // effect too; otherwise the cache could refill past it.
+        assert_eq!(cache.cap(), NonZeroUsize::new(4).unwrap());
+        assert_eq!(cache.len(), 4);
+        let keys: std::vec::Vec<u32> = cache.iter().map(|(key, _)| key.0).collect();
+        assert_eq!(keys, [16, 15, 14, 13]);
+
+        cache.put(PanicHashKey(17), 17);
+        assert_eq!(cache.len(), 4);
+        assert!(!cache.contains(&PanicHashKey(13)));
+        assert!(cache.contains(&PanicHashKey(17)));
     }
 }
