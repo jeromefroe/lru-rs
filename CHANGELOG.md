@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.19.4](https://github.com/jeromefroe/lru-rs/tree/0.19.4) - 2026-12-31
+
+- Do not allocate for the full capacity when cloning a sparse cache.
+
 ## [v0.19.3](https://github.com/jeromefroe/lru-rs/tree/0.19.3) - 2026-12-28
 
 - Keep new capacity when `Hash` panics during shrink.
